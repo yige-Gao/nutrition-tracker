@@ -88,7 +88,6 @@ type DbMealItem = {
 
 type DbCheckin = {
   id: string;
-  checkin_date: string;
   weight: number | null;
   energy: string | null;
   hunger: string | null;
@@ -360,6 +359,55 @@ function getUkDateString(date = new Date()) {
   return `${year}-${month}-${day}`;
 }
 
+function getTimeZoneOffsetMs(date: Date, timeZone: string) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    day: "2-digit",
+    hour: "2-digit",
+    hourCycle: "h23",
+    minute: "2-digit",
+    month: "2-digit",
+    second: "2-digit",
+    timeZone,
+    year: "numeric",
+  }).formatToParts(date);
+
+  const value = (type: string) =>
+    Number(parts.find((part) => part.type === type)?.value ?? 0);
+
+  const zonedTime = Date.UTC(
+    value("year"),
+    value("month") - 1,
+    value("day"),
+    value("hour"),
+    value("minute"),
+    value("second"),
+  );
+
+  return zonedTime - date.getTime();
+}
+
+function getUkDayUtcRange(dateString: string) {
+  const [year, month, day] = dateString.split("-").map(Number);
+  const timeZone = "Europe/London";
+
+  function toUtcIso(dayOffset: number) {
+    const utcGuess = new Date(Date.UTC(year, month - 1, day + dayOffset, 0, 0, 0));
+    const firstPass = new Date(
+      utcGuess.getTime() - getTimeZoneOffsetMs(utcGuess, timeZone),
+    );
+    const secondPass = new Date(
+      utcGuess.getTime() - getTimeZoneOffsetMs(firstPass, timeZone),
+    );
+
+    return secondPass.toISOString();
+  }
+
+  return {
+    end: toUtcIso(1),
+    start: toUtcIso(0),
+  };
+}
+
 function toMealDate(value: string, fallbackDate: string) {
   if (!value.trim() || value.trim().toLowerCase() === "today") {
     return fallbackDate;
@@ -582,17 +630,21 @@ export default function Home() {
 
         setLoadingStep("Loading checkins...");
         console.log("Loading checkins...");
+        const checkinRange = getUkDayUtcRange(dateString);
         const checkinsResult = await supabase
           .from("checkins")
-          .select("id,checkin_date,weight,energy,hunger,notes")
+          .select("*")
           .eq("user_id", DEMO_USER_ID)
-          .eq("checkin_date", dateString)
+          .gte("created_at", checkinRange.start)
+          .lt("created_at", checkinRange.end)
           .order("created_at", { ascending: false })
           .limit(1);
         console.log("Checkins result", checkinsResult);
         if (checkinsResult.error) {
           console.error(checkinsResult.error);
+          alert(`Checkins load failed: ${checkinsResult.error.message}`);
           hadError = true;
+          setCheckins([]);
         }
 
         if (!checkinsResult.error) {
@@ -1102,20 +1154,27 @@ export default function Home() {
 
     if (hasSupabase) {
       try {
-        const checkinPayload = {
+        const checkinInsertPayload = {
           user_id: DEMO_USER_ID,
-          checkin_date: selectedDate,
           weight: Number(checkinDraft.weight) || null,
           energy: checkinDraft.energy,
           hunger: checkinDraft.hunger,
           notes: checkinDraft.notes,
         };
+        const checkinUpdatePayload = {
+          weight: Number(checkinDraft.weight) || null,
+          energy: checkinDraft.energy,
+          hunger: checkinDraft.hunger,
+          notes: checkinDraft.notes,
+        };
+        const checkinRange = getUkDayUtcRange(selectedDate);
 
         const { data: todaysCheckins, error: todaysCheckinsError } = await supabase
           .from("checkins")
           .select("id")
           .eq("user_id", DEMO_USER_ID)
-          .eq("checkin_date", selectedDate)
+          .gte("created_at", checkinRange.start)
+          .lt("created_at", checkinRange.end)
           .order("created_at", { ascending: false })
           .limit(1);
 
@@ -1133,9 +1192,9 @@ export default function Home() {
         const { error } = existingCheckin
           ? await supabase
               .from("checkins")
-              .update(checkinPayload)
+              .update(checkinUpdatePayload)
               .eq("id", existingCheckin.id)
-          : await supabase.from("checkins").insert(checkinPayload);
+          : await supabase.from("checkins").insert(checkinInsertPayload);
 
         if (error) {
           showSupabaseError("saveCheckin", "Supabase check-in save failed", error);
